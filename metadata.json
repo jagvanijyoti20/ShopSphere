@@ -1,0 +1,6 @@
+{
+  "name": "ShopSphere",
+  "description": "A contemporary fashion storefront featuring full-stack catalog browsing, wishlist, shopping bag, account authentication with email and OTP verification, order placement, and order confirmation dispatch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
