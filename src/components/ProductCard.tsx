@@ -6,6 +6,7 @@ import { ProductMedia } from './ProductMedia.tsx';
 interface ProductCardProps {
   product: Product;
   isWishlisted: boolean;
+  mediaAspectClass?: string;
   onOpen: (product: Product) => void;
   onToggleWishlist: (productId: string) => void;
   onQuickAdd: (product: Product) => void;
@@ -14,6 +15,7 @@ interface ProductCardProps {
 export function ProductCard({
   product,
   isWishlisted,
+  mediaAspectClass = 'aspect-[4/5]',
   onOpen,
   onToggleWishlist,
   onQuickAdd,
@@ -21,8 +23,8 @@ export function ProductCard({
   const discountPct = Math.round(((product.mrp - product.price) / product.mrp) * 100);
 
   return (
-    <article className="group flex flex-col">
-      <div className="relative aspect-[4/5] w-full overflow-hidden bg-[#F4F3F0] border border-[#EAECEF]">
+    <article className="group flex flex-col break-inside-avoid">
+      <div className={`relative ${mediaAspectClass} w-full overflow-hidden bg-[#F4F3F0] border border-[#EAECEF]`}>
         <button
           type="button"
           onClick={() => onOpen(product)}

@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Mail, Search, ShieldCheck, Truck } from 'lucide-react';
+import { ArrowRight, Check, Columns3, LayoutGrid, Mail, Search, ShieldCheck, Truck } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { AuthModal } from './components/AuthModal.tsx';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer.tsx';
@@ -26,6 +26,7 @@ export default function App() {
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('featured');
+  const [layoutMode, setLayoutMode] = useState<'grid' | 'lookbook'>('grid');
 
   // Auth & user state (Bearer token strictly held in React memory)
   const [token, setToken] = useState<string | null>(null);
@@ -429,24 +430,55 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="mt-5 flex items-center justify-between text-xs text-[#626770] tabular-nums">
-                <span>
-                  {catalogLoading
-                    ? 'Updating selection...'
-                    : `${products.length} style${products.length === 1 ? '' : 's'}`}
-                </span>
-                {(selectedCategory !== 'All' || searchQuery) && (
+              <div className="mt-5 flex items-center justify-between gap-4 text-xs text-[#626770] tabular-nums">
+                <div className="flex items-center gap-3">
+                  <span>
+                    {catalogLoading
+                      ? 'Updating selection...'
+                      : `${products.length} style${products.length === 1 ? '' : 's'}`}
+                  </span>
+                  {(selectedCategory !== 'All' || searchQuery) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedCategory('All');
+                        setSearchQuery('');
+                      }}
+                      className="text-[#2C4152] hover:underline"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+
+                <div className="inline-flex items-center gap-1 p-0.5 bg-[#F1F2F4]">
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedCategory('All');
-                      setSearchQuery('');
-                    }}
-                    className="text-[#2C4152] hover:underline"
+                    onClick={() => setLayoutMode('grid')}
+                    aria-pressed={layoutMode === 'grid'}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      layoutMode === 'grid'
+                        ? 'bg-white text-[#17191C] shadow-xs'
+                        : 'text-[#626770] hover:text-[#17191C]'
+                    }`}
                   >
-                    Clear filters
+                    <LayoutGrid className="w-3 h-3" />
+                    <span>Grid</span>
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setLayoutMode('lookbook')}
+                    aria-pressed={layoutMode === 'lookbook'}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      layoutMode === 'lookbook'
+                        ? 'bg-white text-[#17191C] shadow-xs'
+                        : 'text-[#626770] hover:text-[#17191C]'
+                    }`}
+                  >
+                    <Columns3 className="w-3 h-3" />
+                    <span>Lookbook</span>
+                  </button>
+                </div>
               </div>
 
               {catalogLoading ? (
@@ -477,6 +509,28 @@ export default function App() {
                   >
                     Show all products
                   </button>
+                </div>
+              ) : layoutMode === 'lookbook' ? (
+                <div className="mt-8 columns-1 sm:columns-2 lg:columns-3 gap-7 space-y-8">
+                  {products.map((product, index) => (
+                    <ProductCard
+                      key={product.id}
+                      product={product}
+                      mediaAspectClass={
+                        index % 4 === 0
+                          ? 'aspect-[3/4]'
+                          : index % 4 === 1
+                          ? 'aspect-square'
+                          : index % 4 === 2
+                          ? 'aspect-[3/4]'
+                          : 'aspect-[4/3]'
+                      }
+                      isWishlisted={Boolean(user?.wishlist.includes(product.id))}
+                      onOpen={setActiveProduct}
+                      onToggleWishlist={handleToggleWishlist}
+                      onQuickAdd={handleQuickAdd}
+                    />
+                  ))}
                 </div>
               ) : (
                 <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-7 gap-y-10">
