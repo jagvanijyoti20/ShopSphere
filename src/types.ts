@@ -44,7 +44,17 @@ export interface User {
   phone: string;
   emailVerified: boolean;
   createdAt: string;
+  lastLoginAt?: string;
   wishlist: string[];
+}
+
+export interface AuthEvent {
+  id: string;
+  userId?: string;
+  email: string;
+  eventType: string;
+  detail?: string;
+  createdAt: string;
 }
 
 export interface CartItem {
@@ -107,7 +117,7 @@ export interface EmailMessage {
   recipientEmail: string;
   recipientName?: string;
   subject: string;
-  category: 'Signup Verification' | 'Login OTP' | 'Order Confirmation';
+  category: 'Signup Verification' | 'Login OTP' | 'Password Reset' | 'Order Confirmation';
   bodyText: string;
   otpCode: string;
   orderNumber?: string;

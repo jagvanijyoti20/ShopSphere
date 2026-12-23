@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
-import { mutateDb } from './db.ts';
+import { insertEmail } from './db.ts';
 import type { EmailMessageRecord, OrderRecord } from './types.ts';
 
 function isSmtpConfigured(): boolean {
@@ -106,7 +106,10 @@ export async function dispatchOtpEmail(params: {
   order?: OrderRecord;
 }): Promise<EmailMessageRecord> {
   const itemSummary = params.order
-    ? params.order.items.map((item) => `${item.quantity}x ${item.brand} ${item.name} (${item.size}) — ₹${(item.unitPrice * item.quantity).toLocaleString('en-IN')}`)
+    ? params.order.items.map(
+        (item) =>
+          `${item.quantity}x ${item.brand} ${item.name} (${item.size}) — ₹${(item.unitPrice * item.quantity).toLocaleString('en-IN')}`
+      )
     : undefined;
 
   const textParts = [
@@ -171,13 +174,6 @@ export async function dispatchOtpEmail(params: {
     createdAt: new Date().toISOString(),
   };
 
-  mutateDb((db) => {
-    db.emails.unshift(record);
-    // Keep last 120 messages in the local store
-    if (db.emails.length > 120) {
-      db.emails = db.emails.slice(0, 120);
-    }
-  });
-
+  insertEmail(record);
   return record;
 }

@@ -610,6 +610,7 @@ export default function App() {
         smtpConfigured={smtpConfigured}
         onClose={() => setAuthOpen(false)}
         onAuthenticated={handleAuthenticated}
+        onUserUpdated={(updated) => setUser(updated)}
         onLogout={handleLogout}
         onOpenInbox={handleOpenInbox}
         onOpenOrders={() => {

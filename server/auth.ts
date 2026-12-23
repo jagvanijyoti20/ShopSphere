@@ -1,11 +1,25 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { readDb, mutateDb } from './db.ts';
+import {
+  consumeOtp,
+  deleteAllSessionsForUser,
+  deleteSessionByTokenHash,
+  findActiveOtp,
+  findSessionByTokenHash,
+  findUserById,
+  incrementOtpAttempts,
+  insertSession,
+  replaceActiveOtp,
+  touchSession,
+} from './db.ts';
 import type { OtpPurpose, PublicUser, UserRecord } from './types.ts';
 
 export const OTP_TTL_MS = 10 * 60 * 1000;
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_OTP_ATTEMPTS = 5;
+export const MAX_LOGIN_FAILURES = 5;
+export const LOGIN_LOCK_DURATION_MS = 15 * 60 * 1000;
+export const RESEND_COOLDOWN_SECONDS = 30;
 
 export function toPublicUser(user: UserRecord): PublicUser {
   return {
@@ -15,6 +29,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
     phone: user.phone,
     emailVerified: user.emailVerified,
     createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt,
     wishlist: user.wishlist,
   };
 }
@@ -42,59 +57,62 @@ export function generateOtpCode(): string {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-export function createSession(userId: string): string {
+export function createSession(userId: string, userAgent?: string): string {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256(rawToken);
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-  mutateDb((db) => {
-    db.sessions = db.sessions.filter((s) => new Date(s.expiresAt).getTime() > now.getTime());
-    db.sessions.push({
-      id: crypto.randomUUID(),
-      userId,
-      tokenHash,
-      createdAt: now.toISOString(),
-      expiresAt,
-    });
+  insertSession({
+    id: crypto.randomUUID(),
+    userId,
+    tokenHash,
+    expiresAt,
+    userAgent,
   });
 
   return rawToken;
 }
 
 export function revokeSession(rawToken: string): void {
-  const tokenHash = sha256(rawToken);
-  mutateDb((db) => {
-    db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
-  });
+  deleteSessionByTokenHash(sha256(rawToken));
 }
 
-export function issueOtp(email: string, purpose: OtpPurpose, targetId: string): { otpCode: string; expiresAt: string } {
+export function revokeAllUserSessions(userId: string): number {
+  return deleteAllSessionsForUser(userId);
+}
+
+export function issueOtp(
+  email: string,
+  purpose: OtpPurpose,
+  targetId: string
+): { otpCode: string; expiresAt: string } {
   const normalizedEmail = email.trim().toLowerCase();
   const otpCode = generateOtpCode();
   const codeHash = sha256(`${normalizedEmail}:${purpose}:${targetId}:${otpCode}`);
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + OTP_TTL_MS).toISOString();
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS).toISOString();
 
-  mutateDb((db) => {
-    // Invalidate earlier unconsumed OTPs for the exact same purpose/target
-    db.otps = db.otps.filter(
-      (entry) =>
-        !(entry.email === normalizedEmail && entry.purpose === purpose && entry.targetId === targetId && !entry.consumedAt)
-    );
-    db.otps.push({
-      id: crypto.randomUUID(),
-      email: normalizedEmail,
-      purpose,
-      targetId,
-      codeHash,
-      expiresAt,
-      attempts: 0,
-      createdAt: now.toISOString(),
-    });
+  replaceActiveOtp({
+    id: crypto.randomUUID(),
+    email: normalizedEmail,
+    purpose,
+    targetId,
+    codeHash,
+    expiresAt,
+    maxAttempts: MAX_OTP_ATTEMPTS,
   });
 
   return { otpCode, expiresAt };
+}
+
+export function getResendCooldownRemaining(
+  email: string,
+  purpose: OtpPurpose,
+  targetId: string
+): number {
+  const active = findActiveOtp(email, purpose, targetId);
+  if (!active) return 0;
+  const elapsedSec = Math.floor((Date.now() - new Date(active.createdAt).getTime()) / 1000);
+  return Math.max(0, RESEND_COOLDOWN_SECONDS - elapsedSec);
 }
 
 export function verifyOtp(
@@ -106,50 +124,45 @@ export function verifyOtp(
   const normalizedEmail = email.trim().toLowerCase();
   const cleanedCode = submittedCode.replace(/\s+/g, '');
 
-  return mutateDb((db) => {
-    const entry = db.otps.find(
-      (item) =>
-        item.email === normalizedEmail &&
-        item.purpose === purpose &&
-        item.targetId === targetId &&
-        !item.consumedAt
-    );
+  const entry = findActiveOtp(normalizedEmail, purpose, targetId);
+  if (!entry) {
+    return { ok: false, error: 'No active verification code found. Request a new OTP.' };
+  }
+  if (new Date(entry.expiresAt).getTime() < Date.now()) {
+    return { ok: false, error: 'This OTP has expired. Please request a fresh code.' };
+  }
+  if (entry.attempts >= entry.maxAttempts) {
+    return { ok: false, error: 'Too many incorrect attempts. Please request a new OTP.' };
+  }
 
-    if (!entry) {
-      return { ok: false as const, error: 'No active verification code found. Request a new OTP.' };
-    }
-    if (new Date(entry.expiresAt).getTime() < Date.now()) {
-      return { ok: false as const, error: 'This OTP has expired. Please request a fresh code.' };
-    }
-    if (entry.attempts >= MAX_OTP_ATTEMPTS) {
-      return { ok: false as const, error: 'Too many incorrect attempts. Please request a new OTP.' };
-    }
+  const expectedBuf = Buffer.from(entry.codeHash, 'hex');
+  const candidateBuf = Buffer.from(
+    sha256(`${normalizedEmail}:${purpose}:${targetId}:${cleanedCode}`),
+    'hex'
+  );
+  const matches =
+    expectedBuf.length === candidateBuf.length && crypto.timingSafeEqual(expectedBuf, candidateBuf);
 
-    const expectedBuf = Buffer.from(entry.codeHash, 'hex');
-    const candidateBuf = Buffer.from(sha256(`${normalizedEmail}:${purpose}:${targetId}:${cleanedCode}`), 'hex');
-    const matches =
-      expectedBuf.length === candidateBuf.length && crypto.timingSafeEqual(expectedBuf, candidateBuf);
+  if (!matches) {
+    const newAttempts = incrementOtpAttempts(entry.id);
+    const remaining = Math.max(0, entry.maxAttempts - newAttempts);
+    return {
+      ok: false,
+      error:
+        remaining > 0
+          ? `Incorrect OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+          : 'Too many incorrect attempts. Please request a new OTP.',
+    };
+  }
 
-    if (!matches) {
-      entry.attempts += 1;
-      const remaining = Math.max(0, MAX_OTP_ATTEMPTS - entry.attempts);
-      return {
-        ok: false as const,
-        error:
-          remaining > 0
-            ? `Incorrect OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-            : 'Too many incorrect attempts. Please request a new OTP.',
-      };
-    }
-
-    entry.consumedAt = new Date().toISOString();
-    return { ok: true as const };
-  });
+  consumeOtp(entry.id);
+  return { ok: true };
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: UserRecord;
   sessionToken?: string;
+  sessionId?: string;
 }
 
 export function extractBearerToken(req: Request): string | null {
@@ -161,25 +174,27 @@ export function extractBearerToken(req: Request): string | null {
   return token.length >= 32 ? token : null;
 }
 
-export function getUserFromRequest(req: Request): { user: UserRecord; token: string } | null {
+export function getUserFromRequest(
+  req: Request
+): { user: UserRecord; token: string; sessionId: string } | null {
   const token = extractBearerToken(req);
   if (!token) {
     return null;
   }
-  const tokenHash = sha256(token);
-  const db = readDb();
-  const session = db.sessions.find((s) => s.tokenHash === tokenHash);
+  const session = findSessionByTokenHash(sha256(token));
   if (!session) {
     return null;
   }
   if (new Date(session.expiresAt).getTime() < Date.now()) {
+    deleteSessionByTokenHash(session.tokenHash);
     return null;
   }
-  const user = db.users.find((u) => u.id === session.userId);
+  const user = findUserById(session.userId);
   if (!user) {
     return null;
   }
-  return { user, token };
+  touchSession(session.id);
+  return { user, token, sessionId: session.id };
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -190,5 +205,6 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
   req.user = resolved.user;
   req.sessionToken = resolved.token;
+  req.sessionId = resolved.sessionId;
   next();
 }

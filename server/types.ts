@@ -38,6 +38,10 @@ export interface UserRecord {
   passwordSalt: string;
   emailVerified: boolean;
   createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+  failedLoginAttempts: number;
+  lockedUntil?: string;
   wishlist: string[];
 }
 
@@ -48,6 +52,7 @@ export interface PublicUser {
   phone: string;
   emailVerified: boolean;
   createdAt: string;
+  lastLoginAt?: string;
   wishlist: string[];
 }
 
@@ -57,9 +62,11 @@ export interface SessionRecord {
   tokenHash: string;
   expiresAt: string;
   createdAt: string;
+  lastSeenAt: string;
+  userAgent?: string;
 }
 
-export type OtpPurpose = 'signup' | 'login' | 'order';
+export type OtpPurpose = 'signup' | 'login' | 'reset_password' | 'order';
 
 export interface OtpRecord {
   id: string;
@@ -69,7 +76,28 @@ export interface OtpRecord {
   codeHash: string;
   expiresAt: string;
   attempts: number;
+  maxAttempts: number;
   consumedAt?: string;
+  createdAt: string;
+}
+
+export interface AuthEventRecord {
+  id: string;
+  userId?: string;
+  email: string;
+  eventType:
+    | 'signup_started'
+    | 'email_verified'
+    | 'login_password'
+    | 'login_otp'
+    | 'login_failed'
+    | 'account_locked'
+    | 'password_reset_requested'
+    | 'password_reset_completed'
+    | 'profile_updated'
+    | 'logout'
+    | 'logout_all';
+  detail?: string;
   createdAt: string;
 }
 
@@ -133,7 +161,7 @@ export interface EmailMessageRecord {
   recipientEmail: string;
   recipientName: string;
   subject: string;
-  category: 'Signup Verification' | 'Login OTP' | 'Order Confirmation';
+  category: 'Signup Verification' | 'Login OTP' | 'Password Reset' | 'Order Confirmation';
   bodyText: string;
   otpCode: string;
   orderNumber?: string;
@@ -142,12 +170,4 @@ export interface EmailMessageRecord {
   deliveryMode: 'smtp' | 'preview';
   read: boolean;
   createdAt: string;
-}
-
-export interface DatabaseSchema {
-  users: UserRecord[];
-  sessions: SessionRecord[];
-  otps: OtpRecord[];
-  orders: OrderRecord[];
-  emails: EmailMessageRecord[];
 }

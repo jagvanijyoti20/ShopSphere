@@ -55,7 +55,8 @@ export function formatINR(amount: number): string {
 }
 
 export const api = {
-  health: () => request<{ ok: boolean; smtpConfigured: boolean }>('/api/health'),
+  health: () =>
+    request<{ ok: boolean; smtpConfigured: boolean; database?: string }>('/api/health'),
 
   getProducts: (params?: { category?: string; q?: string; sort?: string; brand?: string }) => {
     const qs = new URLSearchParams();
@@ -75,6 +76,7 @@ export const api = {
       purpose: 'signup';
       email: string;
       expiresAt: string;
+      resendCooldownSeconds: number;
       deliveryMode: 'smtp' | 'preview';
       message: string;
       previewEmail?: EmailMessage;
@@ -84,16 +86,24 @@ export const api = {
     }),
 
   verifySignupOtp: (data: { email: string; otp: string }) =>
-    request<{ token: string; user: User; unreadEmailCount: number; message: string }>(
-      '/api/auth/verify-signup-otp',
-      {
-        method: 'POST',
-        body: JSON.stringify(data),
-      }
-    ),
+    request<{
+      token: string;
+      user: User;
+      unreadEmailCount: number;
+      activeSessions: number;
+      message: string;
+    }>('/api/auth/verify-signup-otp', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   login: (data: { email: string; password: string }) =>
-    request<{ token: string; user: User; unreadEmailCount: number }>('/api/auth/login', {
+    request<{
+      token: string;
+      user: User;
+      unreadEmailCount: number;
+      activeSessions: number;
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -104,6 +114,7 @@ export const api = {
       purpose: 'login';
       email: string;
       expiresAt: string;
+      resendCooldownSeconds: number;
       deliveryMode: 'smtp' | 'preview';
       message: string;
       previewEmail?: EmailMessage;
@@ -113,14 +124,41 @@ export const api = {
     }),
 
   verifyLoginOtp: (data: { email: string; otp: string }) =>
-    request<{ token: string; user: User; unreadEmailCount: number }>('/api/auth/verify-login-otp', {
+    request<{
+      token: string;
+      user: User;
+      unreadEmailCount: number;
+      activeSessions: number;
+    }>('/api/auth/verify-login-otp', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
 
-  resendOtp: (data: { email: string; purpose: 'signup' | 'login' }) =>
+  requestPasswordReset: (email: string) =>
+    request<{
+      requiresOtp: boolean;
+      purpose: 'reset_password';
+      email: string;
+      expiresAt: string;
+      resendCooldownSeconds: number;
+      deliveryMode: 'smtp' | 'preview';
+      message: string;
+      previewEmail?: EmailMessage;
+    }>('/api/auth/request-password-reset', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+
+  resetPassword: (data: { email: string; otp: string; newPassword: string }) =>
+    request<{ ok: boolean; message: string }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  resendOtp: (data: { email: string; purpose: 'signup' | 'login' | 'reset_password' }) =>
     request<{
       expiresAt: string;
+      resendCooldownSeconds: number;
       deliveryMode: 'smtp' | 'preview';
       message: string;
       previewEmail?: EmailMessage;
@@ -132,8 +170,31 @@ export const api = {
   logout: (token: string) =>
     request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, token),
 
+  logoutAll: (token: string) =>
+    request<{ ok: boolean; revoked: number }>('/api/auth/logout-all', { method: 'POST' }, token),
+
   me: (token: string) =>
-    request<{ user: User; unreadEmailCount: number }>('/api/auth/me', {}, token),
+    request<{
+      user: User;
+      unreadEmailCount: number;
+      activeSessions: number;
+      recentEvents: Array<{
+        id: string;
+        eventType: string;
+        detail?: string;
+        createdAt: string;
+      }>;
+    }>('/api/auth/me', {}, token),
+
+  updateProfile: (token: string, data: { name: string; phone: string }) =>
+    request<{ user: User; message: string }>(
+      '/api/auth/profile',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+      token
+    ),
 
   toggleWishlist: (token: string, productId: string) =>
     request<{ wishlist: string[] }>(
