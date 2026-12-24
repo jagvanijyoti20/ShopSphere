@@ -26,13 +26,13 @@ import {
   STANDARD_SHIPPING_FEE,
   findProductById,
 } from './server/catalog.ts';
+import { dispatchOtpEmail, getMailConfigStatus } from './server/mail.ts';
+import type { EmailMessageRecord, OrderItem, OrderRecord } from './server/types.ts';
 import {
   countActiveSessionsForUser,
   countUnreadEmails,
   findOrderForUser,
   findUserByEmail,
-  findUserById,
-  getDatabaseSummary,
   getEmailsForRecipient,
   getOrdersForUser,
   getRecentAuthEvents,
@@ -47,14 +47,9 @@ import {
   updateUserPassword,
   updateUserProfile,
   upsertUnverifiedUser,
-} from './server/db.ts';
-import { dispatchOtpEmail, getMailConfigStatus } from './server/mail.ts';
-import type { EmailMessageRecord, OrderItem, OrderRecord } from './server/types.ts';
+} from './src/db/repository.ts';
 
 dotenv.config();
-
-// Initialize SQLite database schema on startup
-getDatabaseSummary();
 
 const app = express();
 app.disable('x-powered-by');
@@ -99,6 +94,13 @@ function getSafePreviewPayload(email: EmailMessageRecord) {
     orderTotal: email.orderTotal,
     itemSummary: email.itemSummary,
   };
+}
+
+function sendRouteError(res: express.Response, context: string, error: unknown): void {
+  console.error(`${context}:`, error);
+  const message =
+    error instanceof Error ? error.message : 'Something went wrong. Please try again later.';
+  res.status(500).json({ error: message });
 }
 
 // Validation schemas
@@ -147,7 +149,7 @@ const profileSchema = z.object({
   phone: z
     .string()
     .trim()
-    .regex(/^[+\d][\d\s-]{7,15}$/, 'Enter a valid mobile number.'),
+    .regex(/^$|^[+\d][\d\s-]{7,15}$/, 'Enter a valid mobile number.'),
 });
 
 const wishlistSchema = z.object({
@@ -198,9 +200,9 @@ function formatEstimatedDelivery(): string {
   });
 }
 
-// ---------- Health & Store Info ----------
+// ---------- Health ----------
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, ...getMailConfigStatus(), database: getDatabaseSummary().engine });
+  res.json({ ok: true, ...getMailConfigStatus() });
 });
 
 // ---------- Catalog Routes ----------
@@ -266,7 +268,31 @@ app.get('/api/products/:id', (req, res) => {
   res.json({ product });
 });
 
-// ---------- Authentication & Email OTP Routes (SQLite-backed) ----------
+// ---------- Firebase Google Sign-In Sync ----------
+app.post('/api/auth/google', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    await logAuthEvent({
+      userId: user.id,
+      email: user.email,
+      eventType: 'login_password',
+      detail: 'Signed in with Google',
+    });
+    const [unreadEmailCount, activeSessions] = await Promise.all([
+      countUnreadEmails(user.email),
+      countActiveSessionsForUser(user.id),
+    ]);
+    res.json({
+      user: toPublicUser(user),
+      unreadEmailCount,
+      activeSessions: Math.max(1, activeSessions),
+    });
+  } catch (error) {
+    sendRouteError(res, 'Google sign-in sync failed', error);
+  }
+});
+
+// ---------- Authentication & Email OTP Routes ----------
 app.post('/api/auth/signup', async (req, res) => {
   const clientIp = req.ip || 'local';
   if (!checkRateLimit(`signup:${clientIp}`, 25, 10 * 60 * 1000)) {
@@ -280,102 +306,115 @@ app.post('/api/auth/signup', async (req, res) => {
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const existing = findUserByEmail(email);
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const existing = await findUserByEmail(email);
 
-  if (existing && existing.emailVerified) {
-    res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
-    return;
+    if (existing && existing.emailVerified) {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+      return;
+    }
+
+    const { hash, salt } = hashPassword(parsed.data.password);
+    const userId = existing ? existing.id : crypto.randomUUID();
+
+    await upsertUnverifiedUser({
+      id: userId,
+      name: parsed.data.name,
+      email,
+      phone: parsed.data.phone,
+      passwordHash: hash,
+      passwordSalt: salt,
+      isExisting: Boolean(existing),
+    });
+
+    const { otpCode, expiresAt } = await issueOtp(email, 'signup', userId);
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: email,
+      recipientName: parsed.data.name,
+      category: 'Signup Verification',
+      subject: 'Verify your ShopSphere account',
+      intro:
+        'Welcome to ShopSphere. Use the one-time code below to verify your email address and activate your account.',
+      otpCode,
+      footerNote: 'If you did not create a ShopSphere account, you can safely ignore this email.',
+    });
+
+    await logAuthEvent({
+      userId,
+      email,
+      eventType: 'signup_started',
+      detail: `Verification OTP dispatched (${mailRecord.deliveryMode})`,
+    });
+
+    res.status(201).json({
+      requiresOtp: true,
+      purpose: 'signup',
+      email,
+      expiresAt,
+      resendCooldownSeconds: 30,
+      deliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `Verification OTP sent to ${email}.`
+          : `Verification email queued in the Mail Inbox for ${email}.`,
+      previewEmail: getSafePreviewPayload(mailRecord),
+    });
+  } catch (error) {
+    sendRouteError(res, 'Signup failed', error);
   }
-
-  const { hash, salt } = hashPassword(parsed.data.password);
-  const userId = existing ? existing.id : crypto.randomUUID();
-
-  upsertUnverifiedUser({
-    id: userId,
-    name: parsed.data.name,
-    email,
-    phone: parsed.data.phone,
-    passwordHash: hash,
-    passwordSalt: salt,
-    isExisting: Boolean(existing),
-  });
-
-  const { otpCode, expiresAt } = issueOtp(email, 'signup', userId);
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: email,
-    recipientName: parsed.data.name,
-    category: 'Signup Verification',
-    subject: 'Verify your ShopSphere account',
-    intro:
-      'Welcome to ShopSphere. Use the one-time code below to verify your email address and activate your account.',
-    otpCode,
-    footerNote: 'If you did not create a ShopSphere account, you can safely ignore this email.',
-  });
-
-  logAuthEvent({
-    userId,
-    email,
-    eventType: 'signup_started',
-    detail: `Verification OTP dispatched (${mailRecord.deliveryMode})`,
-  });
-
-  res.status(201).json({
-    requiresOtp: true,
-    purpose: 'signup',
-    email,
-    expiresAt,
-    resendCooldownSeconds: 30,
-    deliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `Verification OTP sent to ${email}.`
-        : `Verification email queued in the Mail Inbox for ${email}.`,
-    previewEmail: getSafePreviewPayload(mailRecord),
-  });
 });
 
-app.post('/api/auth/verify-signup-otp', (req, res) => {
+app.post('/api/auth/verify-signup-otp', async (req, res) => {
   const parsed = verifyOtpSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid 6-digit OTP.' });
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found for this email.' });
-    return;
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found for this email.' });
+      return;
+    }
+
+    const result = await verifyOtp(email, 'signup', user.id, parsed.data.otp);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const verifiedUser = await markUserVerified(user.id);
+    if (!verifiedUser) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    await logAuthEvent({
+      userId: verifiedUser.id,
+      email,
+      eventType: 'email_verified',
+      detail: 'Account activated via email OTP',
+    });
+
+    const token = await createSession(verifiedUser.id, req.get('user-agent'));
+    const [unreadEmailCount, activeSessions] = await Promise.all([
+      countUnreadEmails(email),
+      countActiveSessionsForUser(verifiedUser.id),
+    ]);
+
+    res.json({
+      token,
+      user: toPublicUser(verifiedUser),
+      unreadEmailCount,
+      activeSessions,
+      message: 'Email verified. Welcome to ShopSphere.',
+    });
+  } catch (error) {
+    sendRouteError(res, 'Verify signup OTP failed', error);
   }
-
-  const result = verifyOtp(email, 'signup', user.id, parsed.data.otp);
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-
-  const verifiedUser = markUserVerified(user.id);
-  if (!verifiedUser) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
-
-  logAuthEvent({
-    userId: verifiedUser.id,
-    email,
-    eventType: 'email_verified',
-    detail: 'Account activated via email OTP',
-  });
-
-  const token = createSession(verifiedUser.id, req.get('user-agent'));
-  res.json({
-    token,
-    user: toPublicUser(verifiedUser),
-    unreadEmailCount: countUnreadEmails(email),
-    activeSessions: countActiveSessionsForUser(verifiedUser.id),
-    message: 'Email verified. Welcome to ShopSphere.',
-  });
 });
 
 app.post('/api/auth/login', async (req, res) => {
@@ -391,93 +430,113 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(401).json({ error: 'Incorrect email or password.' });
-    return;
-  }
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(401).json({ error: 'Incorrect email or password.' });
+      return;
+    }
 
-  if (user.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
-    const minutesLeft = Math.max(
-      1,
-      Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000)
-    );
-    res.status(423).json({
-      error: `Account temporarily locked after too many failed attempts. Try again in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'} or reset your password via OTP.`,
-    });
-    return;
-  }
-
-  if (!verifyPassword(parsed.data.password, user.passwordHash, user.passwordSalt)) {
-    const failure = recordLoginFailure(user.id, MAX_LOGIN_FAILURES, LOGIN_LOCK_DURATION_MS);
-    if (failure.lockedUntil) {
-      logAuthEvent({
-        userId: user.id,
-        email,
-        eventType: 'account_locked',
-        detail: 'Locked for 15 minutes after 5 failed password attempts',
-      });
-      res.status(423).json({
-        error:
-          'Too many incorrect password attempts. Account locked for 15 minutes. Use Forgot password or Email OTP.',
+    if (!user.passwordHash || !user.passwordSalt) {
+      res.status(401).json({
+        error: 'This account uses Google sign-in or Email OTP. Choose Google or Email OTP to continue.',
       });
       return;
     }
-    const remaining = Math.max(0, MAX_LOGIN_FAILURES - failure.attempts);
-    logAuthEvent({
-      userId: user.id,
+
+    if (user.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
+      const minutesLeft = Math.max(
+        1,
+        Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000)
+      );
+      res.status(423).json({
+        error: `Account temporarily locked after too many failed attempts. Try again in ${minutesLeft} minute${minutesLeft === 1 ? '' : 's'} or reset your password via OTP.`,
+      });
+      return;
+    }
+
+    if (!verifyPassword(parsed.data.password, user.passwordHash, user.passwordSalt)) {
+      const failure = await recordLoginFailure(
+        user.id,
+        MAX_LOGIN_FAILURES,
+        LOGIN_LOCK_DURATION_MS
+      );
+      if (failure.lockedUntil) {
+        await logAuthEvent({
+          userId: user.id,
+          email,
+          eventType: 'account_locked',
+          detail: 'Locked for 15 minutes after 5 failed password attempts',
+        });
+        res.status(423).json({
+          error:
+            'Too many incorrect password attempts. Account locked for 15 minutes. Use Forgot password or Email OTP.',
+        });
+        return;
+      }
+      const remaining = Math.max(0, MAX_LOGIN_FAILURES - failure.attempts);
+      await logAuthEvent({
+        userId: user.id,
+        email,
+        eventType: 'login_failed',
+        detail: `Incorrect password (${remaining} attempts left)`,
+      });
+      res.status(401).json({
+        error: `Incorrect email or password. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lock.`,
+      });
+      return;
+    }
+
+    if (!user.emailVerified) {
+      const { otpCode, expiresAt } = await issueOtp(email, 'signup', user.id);
+      const mailRecord = await dispatchOtpEmail({
+        recipientEmail: email,
+        recipientName: user.name,
+        category: 'Signup Verification',
+        subject: 'Verify your ShopSphere account',
+        intro:
+          'Your account needs email verification before signing in. Enter the OTP below to continue.',
+        otpCode,
+        footerNote: 'If you did not try to sign in, you can safely ignore this message.',
+      });
+
+      res.status(403).json({
+        requiresOtp: true,
+        purpose: 'signup',
+        email,
+        expiresAt,
+        resendCooldownSeconds: 30,
+        deliveryMode: mailRecord.deliveryMode,
+        error: 'Please verify your email address with the OTP sent to you.',
+        previewEmail: getSafePreviewPayload(mailRecord),
+      });
+      return;
+    }
+
+    const updated = (await recordLoginSuccess(user.id)) || user;
+    await logAuthEvent({
+      userId: updated.id,
       email,
-      eventType: 'login_failed',
-      detail: `Incorrect password (${remaining} attempts left)`,
+      eventType: 'login_password',
+      detail: 'Signed in with email and password',
     });
-    res.status(401).json({
-      error: `Incorrect email or password. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before temporary lock.`,
+
+    const token = await createSession(updated.id, req.get('user-agent'));
+    const [unreadEmailCount, activeSessions] = await Promise.all([
+      countUnreadEmails(email),
+      countActiveSessionsForUser(updated.id),
+    ]);
+
+    res.json({
+      token,
+      user: toPublicUser(updated),
+      unreadEmailCount,
+      activeSessions,
     });
-    return;
+  } catch (error) {
+    sendRouteError(res, 'Login failed', error);
   }
-
-  if (!user.emailVerified) {
-    const { otpCode, expiresAt } = issueOtp(email, 'signup', user.id);
-    const mailRecord = await dispatchOtpEmail({
-      recipientEmail: email,
-      recipientName: user.name,
-      category: 'Signup Verification',
-      subject: 'Verify your ShopSphere account',
-      intro:
-        'Your account needs email verification before signing in. Enter the OTP below to continue.',
-      otpCode,
-      footerNote: 'If you did not try to sign in, you can safely ignore this message.',
-    });
-
-    res.status(403).json({
-      requiresOtp: true,
-      purpose: 'signup',
-      email,
-      expiresAt,
-      resendCooldownSeconds: 30,
-      deliveryMode: mailRecord.deliveryMode,
-      error: 'Please verify your email address with the OTP sent to you.',
-      previewEmail: getSafePreviewPayload(mailRecord),
-    });
-    return;
-  }
-
-  const updated = recordLoginSuccess(user.id) || user;
-  logAuthEvent({
-    userId: updated.id,
-    email,
-    eventType: 'login_password',
-    detail: 'Signed in with email and password',
-  });
-
-  const token = createSession(updated.id, req.get('user-agent'));
-  res.json({
-    token,
-    user: toPublicUser(updated),
-    unreadEmailCount: countUnreadEmails(email),
-    activeSessions: countActiveSessionsForUser(updated.id),
-  });
 });
 
 app.post('/api/auth/request-login-otp', async (req, res) => {
@@ -493,76 +552,89 @@ app.post('/api/auth/request-login-otp', async (req, res) => {
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res
-      .status(404)
-      .json({ error: 'No ShopSphere account found for this email. Create an account first.' });
-    return;
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res
+        .status(404)
+        .json({ error: 'No ShopSphere account found for this email. Create an account first.' });
+      return;
+    }
+
+    const { otpCode, expiresAt } = await issueOtp(email, 'login', user.id);
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: email,
+      recipientName: user.name,
+      category: 'Login OTP',
+      subject: 'Your ShopSphere sign-in code',
+      intro: 'Use the one-time password below to sign in securely to your ShopSphere account.',
+      otpCode,
+      footerNote: 'Never share this OTP with anyone. ShopSphere will never ask for your code by phone.',
+    });
+
+    res.json({
+      requiresOtp: true,
+      purpose: 'login',
+      email,
+      expiresAt,
+      resendCooldownSeconds: 30,
+      deliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `Sign-in OTP sent to ${email}.`
+          : `Sign-in OTP queued in the Mail Inbox for ${email}.`,
+      previewEmail: getSafePreviewPayload(mailRecord),
+    });
+  } catch (error) {
+    sendRouteError(res, 'Request login OTP failed', error);
   }
-
-  const { otpCode, expiresAt } = issueOtp(email, 'login', user.id);
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: email,
-    recipientName: user.name,
-    category: 'Login OTP',
-    subject: 'Your ShopSphere sign-in code',
-    intro: 'Use the one-time password below to sign in securely to your ShopSphere account.',
-    otpCode,
-    footerNote: 'Never share this OTP with anyone. ShopSphere will never ask for your code by phone.',
-  });
-
-  res.json({
-    requiresOtp: true,
-    purpose: 'login',
-    email,
-    expiresAt,
-    resendCooldownSeconds: 30,
-    deliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `Sign-in OTP sent to ${email}.`
-        : `Sign-in OTP queued in the Mail Inbox for ${email}.`,
-    previewEmail: getSafePreviewPayload(mailRecord),
-  });
 });
 
-app.post('/api/auth/verify-login-otp', (req, res) => {
+app.post('/api/auth/verify-login-otp', async (req, res) => {
   const parsed = verifyOtpSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid 6-digit OTP.' });
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const result = await verifyOtp(email, 'login', user.id, parsed.data.otp);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const verifiedUser = (await markUserVerified(user.id)) || user;
+    await logAuthEvent({
+      userId: verifiedUser.id,
+      email,
+      eventType: 'login_otp',
+      detail: 'Signed in via 6-digit email OTP',
+    });
+
+    const token = await createSession(verifiedUser.id, req.get('user-agent'));
+    const [unreadEmailCount, activeSessions] = await Promise.all([
+      countUnreadEmails(email),
+      countActiveSessionsForUser(verifiedUser.id),
+    ]);
+
+    res.json({
+      token,
+      user: toPublicUser(verifiedUser),
+      unreadEmailCount,
+      activeSessions,
+    });
+  } catch (error) {
+    sendRouteError(res, 'Verify login OTP failed', error);
   }
-
-  const result = verifyOtp(email, 'login', user.id, parsed.data.otp);
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-
-  const verifiedUser = markUserVerified(user.id) || user;
-  logAuthEvent({
-    userId: verifiedUser.id,
-    email,
-    eventType: 'login_otp',
-    detail: 'Signed in via 6-digit email OTP',
-  });
-
-  const token = createSession(verifiedUser.id, req.get('user-agent'));
-  res.json({
-    token,
-    user: toPublicUser(verifiedUser),
-    unreadEmailCount: countUnreadEmails(email),
-    activeSessions: countActiveSessionsForUser(verifiedUser.id),
-  });
 });
 
 app.post('/api/auth/request-password-reset', async (req, res) => {
@@ -578,49 +650,53 @@ app.post('/api/auth/request-password-reset', async (req, res) => {
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(404).json({ error: 'No ShopSphere account found for this email.' });
-    return;
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(404).json({ error: 'No ShopSphere account found for this email.' });
+      return;
+    }
+
+    const { otpCode, expiresAt } = await issueOtp(email, 'reset_password', user.id);
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: email,
+      recipientName: user.name,
+      category: 'Password Reset',
+      subject: 'Reset your ShopSphere password',
+      intro:
+        'We received a request to reset your ShopSphere password. Enter the 6-digit code below along with your new password.',
+      otpCode,
+      footerNote:
+        'If you did not request a password reset, you can safely ignore this email. Your existing password remains unchanged.',
+    });
+
+    await logAuthEvent({
+      userId: user.id,
+      email,
+      eventType: 'password_reset_requested',
+      detail: 'Reset OTP sent to registered email',
+    });
+
+    res.json({
+      requiresOtp: true,
+      purpose: 'reset_password',
+      email,
+      expiresAt,
+      resendCooldownSeconds: 30,
+      deliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `Password reset OTP sent to ${email}.`
+          : `Password reset OTP queued in the Mail Inbox for ${email}.`,
+      previewEmail: getSafePreviewPayload(mailRecord),
+    });
+  } catch (error) {
+    sendRouteError(res, 'Request password reset failed', error);
   }
-
-  const { otpCode, expiresAt } = issueOtp(email, 'reset_password', user.id);
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: email,
-    recipientName: user.name,
-    category: 'Password Reset',
-    subject: 'Reset your ShopSphere password',
-    intro:
-      'We received a request to reset your ShopSphere password. Enter the 6-digit code below along with your new password.',
-    otpCode,
-    footerNote:
-      'If you did not request a password reset, you can safely ignore this email. Your existing password remains unchanged.',
-  });
-
-  logAuthEvent({
-    userId: user.id,
-    email,
-    eventType: 'password_reset_requested',
-    detail: 'Reset OTP sent to registered email',
-  });
-
-  res.json({
-    requiresOtp: true,
-    purpose: 'reset_password',
-    email,
-    expiresAt,
-    resendCooldownSeconds: 30,
-    deliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `Password reset OTP sent to ${email}.`
-        : `Password reset OTP queued in the Mail Inbox for ${email}.`,
-    previewEmail: getSafePreviewPayload(mailRecord),
-  });
 });
 
-app.post('/api/auth/reset-password', (req, res) => {
+app.post('/api/auth/reset-password', async (req, res) => {
   const parsed = resetPasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     res
@@ -629,35 +705,39 @@ app.post('/api/auth/reset-password', (req, res) => {
     return;
   }
 
-  const email = parsed.data.email.toLowerCase();
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
+  try {
+    const email = parsed.data.email.toLowerCase();
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const result = await verifyOtp(email, 'reset_password', user.id, parsed.data.otp);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const { hash, salt } = hashPassword(parsed.data.newPassword);
+    await updateUserPassword(user.id, hash, salt);
+    await revokeAllUserSessions(user.id);
+    await markUserVerified(user.id);
+
+    await logAuthEvent({
+      userId: user.id,
+      email,
+      eventType: 'password_reset_completed',
+      detail: 'Password updated and prior sessions revoked',
+    });
+
+    res.json({
+      ok: true,
+      message: 'Password updated successfully. Please sign in with your new password.',
+    });
+  } catch (error) {
+    sendRouteError(res, 'Reset password failed', error);
   }
-
-  const result = verifyOtp(email, 'reset_password', user.id, parsed.data.otp);
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(parsed.data.newPassword);
-  updateUserPassword(user.id, hash, salt);
-  revokeAllUserSessions(user.id);
-  markUserVerified(user.id);
-
-  logAuthEvent({
-    userId: user.id,
-    email,
-    eventType: 'password_reset_completed',
-    detail: 'Password updated and prior sessions revoked',
-  });
-
-  res.json({
-    ok: true,
-    message: 'Password updated successfully. Please sign in with your new password.',
-  });
 });
 
 app.post('/api/auth/resend-otp', async (req, res) => {
@@ -677,117 +757,142 @@ app.post('/api/auth/resend-otp', async (req, res) => {
     return;
   }
 
-  const user = findUserByEmail(email);
-  if (!user) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
+  try {
+    const user = await findUserByEmail(email);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
 
-  const cooldownLeft = getResendCooldownRemaining(email, parsed.data.purpose, user.id);
-  if (cooldownLeft > 0) {
-    res.status(429).json({
-      error: `Please wait ${cooldownLeft}s before requesting another OTP.`,
-      cooldownLeft,
+    const cooldownLeft = await getResendCooldownRemaining(email, parsed.data.purpose, user.id);
+    if (cooldownLeft > 0) {
+      res.status(429).json({
+        error: `Please wait ${cooldownLeft}s before requesting another OTP.`,
+        cooldownLeft,
+      });
+      return;
+    }
+
+    const { otpCode, expiresAt } = await issueOtp(email, parsed.data.purpose, user.id);
+    const categoryMap = {
+      signup: 'Signup Verification',
+      login: 'Login OTP',
+      reset_password: 'Password Reset',
+    } as const;
+    const subjectMap = {
+      signup: 'Your new ShopSphere verification code',
+      login: 'Your new ShopSphere sign-in code',
+      reset_password: 'Your new ShopSphere password reset code',
+    } as const;
+
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: email,
+      recipientName: user.name,
+      category: categoryMap[parsed.data.purpose],
+      subject: subjectMap[parsed.data.purpose],
+      intro: 'Here is a fresh one-time code as requested. Previous codes are no longer valid.',
+      otpCode,
+      footerNote: 'Valid for 10 minutes.',
     });
-    return;
+
+    res.json({
+      expiresAt,
+      resendCooldownSeconds: 30,
+      deliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `A fresh OTP was sent to ${email}.`
+          : `A fresh OTP email is ready in your Mail Inbox.`,
+      previewEmail: getSafePreviewPayload(mailRecord),
+    });
+  } catch (error) {
+    sendRouteError(res, 'Resend OTP failed', error);
   }
-
-  const { otpCode, expiresAt } = issueOtp(email, parsed.data.purpose, user.id);
-  const categoryMap = {
-    signup: 'Signup Verification',
-    login: 'Login OTP',
-    reset_password: 'Password Reset',
-  } as const;
-  const subjectMap = {
-    signup: 'Your new ShopSphere verification code',
-    login: 'Your new ShopSphere sign-in code',
-    reset_password: 'Your new ShopSphere password reset code',
-  } as const;
-
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: email,
-    recipientName: user.name,
-    category: categoryMap[parsed.data.purpose],
-    subject: subjectMap[parsed.data.purpose],
-    intro: 'Here is a fresh one-time code as requested. Previous codes are no longer valid.',
-    otpCode,
-    footerNote: 'Valid for 10 minutes.',
-  });
-
-  res.json({
-    expiresAt,
-    resendCooldownSeconds: 30,
-    deliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `A fresh OTP was sent to ${email}.`
-        : `A fresh OTP email is ready in your Mail Inbox.`,
-    previewEmail: getSafePreviewPayload(mailRecord),
-  });
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
-  if (req.sessionToken) {
-    revokeSession(req.sessionToken);
+app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (req.authProvider === 'session' && req.sessionToken) {
+      await revokeSession(req.sessionToken);
+    }
+    await logAuthEvent({
+      userId: req.user!.id,
+      email: req.user!.email,
+      eventType: 'logout',
+      detail: 'Signed out from current session',
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    sendRouteError(res, 'Logout failed', error);
   }
-  logAuthEvent({
-    userId: req.user!.id,
-    email: req.user!.email,
-    eventType: 'logout',
-    detail: 'Signed out from current session',
-  });
-  res.json({ ok: true });
 });
 
-app.post('/api/auth/logout-all', requireAuth, (req: AuthenticatedRequest, res) => {
-  const revoked = revokeAllUserSessions(req.user!.id);
-  logAuthEvent({
-    userId: req.user!.id,
-    email: req.user!.email,
-    eventType: 'logout_all',
-    detail: `Signed out from ${revoked} session${revoked === 1 ? '' : 's'}`,
-  });
-  res.json({ ok: true, revoked });
+app.post('/api/auth/logout-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const revoked = await revokeAllUserSessions(req.user!.id);
+    await logAuthEvent({
+      userId: req.user!.id,
+      email: req.user!.email,
+      eventType: 'logout_all',
+      detail: `Signed out from ${revoked} session${revoked === 1 ? '' : 's'}`,
+    });
+    res.json({ ok: true, revoked });
+  } catch (error) {
+    sendRouteError(res, 'Logout all failed', error);
+  }
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = req.user!;
-  res.json({
-    user: toPublicUser(user),
-    unreadEmailCount: countUnreadEmails(user.email),
-    activeSessions: countActiveSessionsForUser(user.id),
-    recentEvents: getRecentAuthEvents(user.id, 6),
-  });
+app.get('/api/auth/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const [unreadEmailCount, activeSessions, recentEvents] = await Promise.all([
+      countUnreadEmails(user.email),
+      countActiveSessionsForUser(user.id),
+      getRecentAuthEvents(user.id, 6),
+    ]);
+    res.json({
+      user: toPublicUser(user),
+      unreadEmailCount,
+      activeSessions: req.authProvider === 'firebase' ? Math.max(1, activeSessions) : activeSessions,
+      recentEvents,
+    });
+  } catch (error) {
+    sendRouteError(res, 'Fetch account failed', error);
+  }
 });
 
-app.patch('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+app.patch('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = profileSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile details.' });
     return;
   }
 
-  const updated = updateUserProfile(req.user!.id, parsed.data.name, parsed.data.phone);
-  if (!updated) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
+  try {
+    const updated = await updateUserProfile(req.user!.id, parsed.data.name, parsed.data.phone);
+    if (!updated) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    await logAuthEvent({
+      userId: updated.id,
+      email: updated.email,
+      eventType: 'profile_updated',
+      detail: 'Updated name and phone number',
+    });
+
+    res.json({
+      user: toPublicUser(updated),
+      message: 'Profile updated.',
+    });
+  } catch (error) {
+    sendRouteError(res, 'Profile update failed', error);
   }
-
-  logAuthEvent({
-    userId: updated.id,
-    email: updated.email,
-    eventType: 'profile_updated',
-    detail: 'Updated name and phone number',
-  });
-
-  res.json({
-    user: toPublicUser(updated),
-    message: 'Profile updated.',
-  });
 });
 
 // ---------- Wishlist ----------
-app.post('/api/wishlist/toggle', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/wishlist/toggle', requireAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = wishlistSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid product.' });
@@ -800,8 +905,12 @@ app.post('/api/wishlist/toggle', requireAuth, (req: AuthenticatedRequest, res) =
     return;
   }
 
-  const wishlist = toggleWishlistItem(req.user!.id, product.id);
-  res.json({ wishlist });
+  try {
+    const wishlist = await toggleWishlistItem(req.user!.id, product.id);
+    res.json({ wishlist });
+  } catch (error) {
+    sendRouteError(res, 'Wishlist update failed', error);
+  }
 });
 
 // ---------- Orders & Order Confirmation OTP ----------
@@ -869,69 +978,82 @@ app.post('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
   const shippingFee = discountedSubtotal >= FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_SHIPPING_FEE;
   const total = discountedSubtotal + shippingFee;
 
-  const orderId = crypto.randomUUID();
-  const orderNumber = `SS-${new Date().getFullYear()}-${String(crypto.randomInt(10000, 99999))}`;
-  const order: OrderRecord = {
-    id: orderId,
-    orderNumber,
-    userId: user.id,
-    email: user.email,
-    items: orderItems,
-    address: parsed.data.address,
-    paymentMethod: parsed.data.paymentMethod,
-    couponCode,
-    subtotal,
-    mrpTotal,
-    couponDiscount,
-    shippingFee,
-    total,
-    status: 'Awaiting OTP Verification',
-    otpVerified: false,
-    emailDeliveryMode: 'preview',
-    estimatedDelivery: formatEstimatedDelivery(),
-    createdAt: new Date().toISOString(),
-  };
+  try {
+    const orderId = crypto.randomUUID();
+    const orderNumber = `SS-${new Date().getFullYear()}-${String(crypto.randomInt(10000, 99999))}`;
+    const order: OrderRecord = {
+      id: orderId,
+      orderNumber,
+      userId: user.id,
+      email: user.email,
+      items: orderItems,
+      address: parsed.data.address,
+      paymentMethod: parsed.data.paymentMethod,
+      couponCode,
+      subtotal,
+      mrpTotal,
+      couponDiscount,
+      shippingFee,
+      total,
+      status: 'Awaiting OTP Verification',
+      otpVerified: false,
+      emailDeliveryMode: 'preview',
+      estimatedDelivery: formatEstimatedDelivery(),
+      createdAt: new Date().toISOString(),
+    };
 
-  const { otpCode } = issueOtp(user.email, 'order', order.id);
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: user.email,
-    recipientName: parsed.data.address.fullName,
-    category: 'Order Confirmation',
-    subject: `Order ${orderNumber} placed — confirmation OTP inside`,
-    intro: `Thank you for shopping with ShopSphere. Your order ${orderNumber} has been received. Enter the 6-digit OTP below to confirm your order and release it for dispatch, or keep it handy for delivery verification.`,
-    otpCode,
-    order,
-    footerNote: `Shipping to: ${parsed.data.address.line1}, ${parsed.data.address.city}, ${parsed.data.address.state} ${parsed.data.address.postalCode}.`,
-  });
+    const { otpCode } = await issueOtp(user.email, 'order', order.id);
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: user.email,
+      recipientName: parsed.data.address.fullName,
+      category: 'Order Confirmation',
+      subject: `Order ${orderNumber} placed — confirmation OTP inside`,
+      intro: `Thank you for shopping with ShopSphere. Your order ${orderNumber} has been received. Enter the 6-digit OTP below to confirm your order and release it for dispatch, or keep it handy for delivery verification.`,
+      otpCode,
+      order,
+      footerNote: `Shipping to: ${parsed.data.address.line1}, ${parsed.data.address.city}, ${parsed.data.address.state} ${parsed.data.address.postalCode}.`,
+    });
 
-  order.emailDeliveryMode = mailRecord.deliveryMode;
-  insertOrder(order);
+    order.emailDeliveryMode = mailRecord.deliveryMode;
+    await insertOrder(order);
 
-  res.status(201).json({
-    order,
-    unreadEmailCount: countUnreadEmails(user.email),
-    emailDeliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `Order ${orderNumber} placed. Confirmation email and OTP sent to ${user.email}.`
-        : `Order ${orderNumber} placed. Check your Mail Inbox for the confirmation email and 6-digit OTP.`,
-  });
-});
-
-app.get('/api/orders', requireAuth, (req: AuthenticatedRequest, res) => {
-  res.json({ orders: getOrdersForUser(req.user!.id) });
-});
-
-app.get('/api/orders/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-  const order = findOrderForUser(req.params.id, req.user!.id);
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
+    const unreadEmailCount = await countUnreadEmails(user.email);
+    res.status(201).json({
+      order,
+      unreadEmailCount,
+      emailDeliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `Order ${orderNumber} placed. Confirmation email and OTP sent to ${user.email}.`
+          : `Order ${orderNumber} placed. Check your Mail Inbox for the confirmation email and 6-digit OTP.`,
+    });
+  } catch (error) {
+    sendRouteError(res, 'Order placement failed', error);
   }
-  res.json({ order });
 });
 
-app.post('/api/orders/:id/verify-otp', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    res.json({ orders: await getOrdersForUser(req.user!.id) });
+  } catch (error) {
+    sendRouteError(res, 'Fetch orders failed', error);
+  }
+});
+
+app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const order = await findOrderForUser(req.params.id, req.user!.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    res.json({ order });
+  } catch (error) {
+    sendRouteError(res, 'Fetch order failed', error);
+  }
+});
+
+app.post('/api/orders/:id/verify-otp', requireAuth, async (req: AuthenticatedRequest, res) => {
   const user = req.user!;
   const parsed = verifyOrderOtpSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -939,81 +1061,94 @@ app.post('/api/orders/:id/verify-otp', requireAuth, (req: AuthenticatedRequest, 
     return;
   }
 
-  const order = findOrderForUser(req.params.id, user.id);
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
-  if (order.otpVerified) {
-    res.json({ order, message: 'This order is already verified.' });
-    return;
-  }
+  try {
+    const order = await findOrderForUser(req.params.id, user.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (order.otpVerified) {
+      res.json({ order, message: 'This order is already verified.' });
+      return;
+    }
 
-  const result = verifyOtp(user.email, 'order', order.id, parsed.data.otp);
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
+    const result = await verifyOtp(user.email, 'order', order.id, parsed.data.otp);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
 
-  const updated = markOrderOtpVerified(order.id, user.id);
-  res.json({
-    order: updated,
-    message: `Order ${order.orderNumber} verified and confirmed for dispatch.`,
-  });
+    const updated = await markOrderOtpVerified(order.id, user.id);
+    res.json({
+      order: updated,
+      message: `Order ${order.orderNumber} verified and confirmed for dispatch.`,
+    });
+  } catch (error) {
+    sendRouteError(res, 'Verify order OTP failed', error);
+  }
 });
 
 app.post('/api/orders/:id/resend-otp', requireAuth, async (req: AuthenticatedRequest, res) => {
   const user = req.user!;
-  const order = findOrderForUser(req.params.id, user.id);
-  if (!order) {
-    res.status(404).json({ error: 'Order not found.' });
-    return;
-  }
-  if (order.otpVerified) {
-    res.status(400).json({ error: 'Order is already verified.' });
-    return;
-  }
+  try {
+    const order = await findOrderForUser(req.params.id, user.id);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (order.otpVerified) {
+      res.status(400).json({ error: 'Order is already verified.' });
+      return;
+    }
 
-  const { otpCode } = issueOtp(user.email, 'order', order.id);
-  const mailRecord = await dispatchOtpEmail({
-    recipientEmail: user.email,
-    recipientName: order.address.fullName,
-    category: 'Order Confirmation',
-    subject: `New OTP for order ${order.orderNumber}`,
-    intro: `Here is your new 6-digit verification code for order ${order.orderNumber}.`,
-    otpCode,
-    order,
-    footerNote: 'Previous OTP codes for this order have expired.',
-  });
+    const { otpCode } = await issueOtp(user.email, 'order', order.id);
+    const mailRecord = await dispatchOtpEmail({
+      recipientEmail: user.email,
+      recipientName: order.address.fullName,
+      category: 'Order Confirmation',
+      subject: `New OTP for order ${order.orderNumber}`,
+      intro: `Here is your new 6-digit verification code for order ${order.orderNumber}.`,
+      otpCode,
+      order,
+      footerNote: 'Previous OTP codes for this order have expired.',
+    });
 
-  res.json({
-    unreadEmailCount: countUnreadEmails(user.email),
-    deliveryMode: mailRecord.deliveryMode,
-    message:
-      mailRecord.deliveryMode === 'smtp'
-        ? `A fresh OTP was emailed to ${user.email}.`
-        : `A fresh OTP email was delivered to your Mail Inbox.`,
-  });
+    res.json({
+      unreadEmailCount: await countUnreadEmails(user.email),
+      deliveryMode: mailRecord.deliveryMode,
+      message:
+        mailRecord.deliveryMode === 'smtp'
+          ? `A fresh OTP was emailed to ${user.email}.`
+          : `A fresh OTP email was delivered to your Mail Inbox.`,
+    });
+  } catch (error) {
+    sendRouteError(res, 'Resend order OTP failed', error);
+  }
 });
 
 // ---------- Mail & OTP Inbox (Owner-only) ----------
-app.get('/api/emails', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = req.user!;
-  res.json({ emails: getEmailsForRecipient(user.email), ...getMailConfigStatus() });
-});
-
-app.post('/api/emails/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
-  const user = req.user!;
-  const updated = markEmailAsRead(req.params.id, user.email);
-  if (!updated) {
-    res.status(404).json({ error: 'Email not found.' });
-    return;
+app.get('/api/emails', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    res.json({ emails: await getEmailsForRecipient(user.email), ...getMailConfigStatus() });
+  } catch (error) {
+    sendRouteError(res, 'Fetch emails failed', error);
   }
-  res.json({ ok: true, unreadEmailCount: countUnreadEmails(user.email) });
 });
 
-// Unused import safety check
-void findUserById;
+app.post('/api/emails/:id/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const updated = await markEmailAsRead(req.params.id, user.email);
+    if (!updated) {
+      res.status(404).json({ error: 'Email not found.' });
+      return;
+    }
+    res.json({ ok: true, unreadEmailCount: await countUnreadEmails(user.email) });
+  } catch (error) {
+    sendRouteError(res, 'Mark email read failed', error);
+  }
+});
 
 // ---------- Vite Dev Middleware / Production Static Assets ----------
 async function startServer() {
@@ -1041,7 +1176,7 @@ async function startServer() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`ShopSphere server (SQLite) running on http://0.0.0.0:${port}`);
+    console.log(`ShopSphere server running on http://0.0.0.0:${port}`);
   });
 }
 

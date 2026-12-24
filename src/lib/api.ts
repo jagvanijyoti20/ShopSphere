@@ -56,7 +56,14 @@ export function formatINR(amount: number): string {
 
 export const api = {
   health: () =>
-    request<{ ok: boolean; smtpConfigured: boolean; database?: string }>('/api/health'),
+    request<{ ok: boolean; smtpConfigured: boolean }>('/api/health'),
+
+  syncGoogleUser: (idToken: string) =>
+    request<{ user: User; unreadEmailCount: number; activeSessions: number }>(
+      '/api/auth/google',
+      { method: 'POST' },
+      idToken
+    ),
 
   getProducts: (params?: { category?: string; q?: string; sort?: string; brand?: string }) => {
     const qs = new URLSearchParams();

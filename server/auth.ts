@@ -11,7 +11,9 @@ import {
   insertSession,
   replaceActiveOtp,
   touchSession,
-} from './db.ts';
+  upsertFirebaseUser,
+} from '../src/db/repository.ts';
+import { adminAuth } from '../src/lib/firebase-admin.ts';
 import type { OtpPurpose, PublicUser, UserRecord } from './types.ts';
 
 export const OTP_TTL_MS = 10 * 60 * 1000;
@@ -57,12 +59,12 @@ export function generateOtpCode(): string {
   return String(crypto.randomInt(100000, 1000000));
 }
 
-export function createSession(userId: string, userAgent?: string): string {
+export async function createSession(userId: string, userAgent?: string): Promise<string> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-  insertSession({
+  await insertSession({
     id: crypto.randomUUID(),
     userId,
     tokenHash,
@@ -73,25 +75,25 @@ export function createSession(userId: string, userAgent?: string): string {
   return rawToken;
 }
 
-export function revokeSession(rawToken: string): void {
-  deleteSessionByTokenHash(sha256(rawToken));
+export async function revokeSession(rawToken: string): Promise<void> {
+  await deleteSessionByTokenHash(sha256(rawToken));
 }
 
-export function revokeAllUserSessions(userId: string): number {
-  return deleteAllSessionsForUser(userId);
+export async function revokeAllUserSessions(userId: string): Promise<number> {
+  return await deleteAllSessionsForUser(userId);
 }
 
-export function issueOtp(
+export async function issueOtp(
   email: string,
   purpose: OtpPurpose,
   targetId: string
-): { otpCode: string; expiresAt: string } {
+): Promise<{ otpCode: string; expiresAt: string }> {
   const normalizedEmail = email.trim().toLowerCase();
   const otpCode = generateOtpCode();
   const codeHash = sha256(`${normalizedEmail}:${purpose}:${targetId}:${otpCode}`);
   const expiresAt = new Date(Date.now() + OTP_TTL_MS).toISOString();
 
-  replaceActiveOtp({
+  await replaceActiveOtp({
     id: crypto.randomUUID(),
     email: normalizedEmail,
     purpose,
@@ -104,27 +106,27 @@ export function issueOtp(
   return { otpCode, expiresAt };
 }
 
-export function getResendCooldownRemaining(
+export async function getResendCooldownRemaining(
   email: string,
   purpose: OtpPurpose,
   targetId: string
-): number {
-  const active = findActiveOtp(email, purpose, targetId);
+): Promise<number> {
+  const active = await findActiveOtp(email, purpose, targetId);
   if (!active) return 0;
   const elapsedSec = Math.floor((Date.now() - new Date(active.createdAt).getTime()) / 1000);
   return Math.max(0, RESEND_COOLDOWN_SECONDS - elapsedSec);
 }
 
-export function verifyOtp(
+export async function verifyOtp(
   email: string,
   purpose: OtpPurpose,
   targetId: string,
   submittedCode: string
-): { ok: true } | { ok: false; error: string } {
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const normalizedEmail = email.trim().toLowerCase();
   const cleanedCode = submittedCode.replace(/\s+/g, '');
 
-  const entry = findActiveOtp(normalizedEmail, purpose, targetId);
+  const entry = await findActiveOtp(normalizedEmail, purpose, targetId);
   if (!entry) {
     return { ok: false, error: 'No active verification code found. Request a new OTP.' };
   }
@@ -144,7 +146,7 @@ export function verifyOtp(
     expectedBuf.length === candidateBuf.length && crypto.timingSafeEqual(expectedBuf, candidateBuf);
 
   if (!matches) {
-    const newAttempts = incrementOtpAttempts(entry.id);
+    const newAttempts = await incrementOtpAttempts(entry.id);
     const remaining = Math.max(0, entry.maxAttempts - newAttempts);
     return {
       ok: false,
@@ -155,7 +157,7 @@ export function verifyOtp(
     };
   }
 
-  consumeOtp(entry.id);
+  await consumeOtp(entry.id);
   return { ok: true };
 }
 
@@ -163,6 +165,7 @@ export interface AuthenticatedRequest extends Request {
   user?: UserRecord;
   sessionToken?: string;
   sessionId?: string;
+  authProvider?: 'firebase' | 'session';
 }
 
 export function extractBearerToken(req: Request): string | null {
@@ -174,37 +177,61 @@ export function extractBearerToken(req: Request): string | null {
   return token.length >= 32 ? token : null;
 }
 
-export function getUserFromRequest(
-  req: Request
-): { user: UserRecord; token: string; sessionId: string } | null {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const token = extractBearerToken(req);
   if (!token) {
-    return null;
-  }
-  const session = findSessionByTokenHash(sha256(token));
-  if (!session) {
-    return null;
-  }
-  if (new Date(session.expiresAt).getTime() < Date.now()) {
-    deleteSessionByTokenHash(session.tokenHash);
-    return null;
-  }
-  const user = findUserById(session.userId);
-  if (!user) {
-    return null;
-  }
-  touchSession(session.id);
-  return { user, token, sessionId: session.id };
-}
-
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const resolved = getUserFromRequest(req);
-  if (!resolved) {
     res.status(401).json({ error: 'Please sign in to continue.' });
     return;
   }
-  req.user = resolved.user;
-  req.sessionToken = resolved.token;
-  req.sessionId = resolved.sessionId;
-  next();
+
+  try {
+    // 1. Check DB-backed session token first (for Email/Password & OTP accounts)
+    if (token.length === 64 && /^[a-f0-9]+$/i.test(token)) {
+      const session = await findSessionByTokenHash(sha256(token));
+      if (!session) {
+        res.status(401).json({ error: 'Please sign in to continue.' });
+        return;
+      }
+      if (new Date(session.expiresAt).getTime() < Date.now()) {
+        await deleteSessionByTokenHash(session.tokenHash);
+        res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+        return;
+      }
+      const user = await findUserById(session.userId);
+      if (!user) {
+        res.status(401).json({ error: 'Please sign in to continue.' });
+        return;
+      }
+      await touchSession(session.id);
+      req.user = user;
+      req.sessionToken = token;
+      req.sessionId = session.id;
+      req.authProvider = 'session';
+      next();
+      return;
+    }
+
+    // 2. Otherwise verify Firebase ID token cryptographically (zero IAM required)
+    const decoded = await adminAuth.verifyIdToken(token);
+    if (!decoded.email) {
+      res.status(401).json({ error: 'Google account must provide an email address.' });
+      return;
+    }
+    const user = await upsertFirebaseUser({
+      uid: decoded.uid,
+      email: decoded.email,
+      name: decoded.name || decoded.email.split('@')[0],
+    });
+    req.user = user;
+    req.sessionToken = token;
+    req.authProvider = 'firebase';
+    next();
+  } catch (error) {
+    console.error('Authentication check failed:', error);
+    res.status(401).json({ error: 'Please sign in to continue.' });
+  }
 }

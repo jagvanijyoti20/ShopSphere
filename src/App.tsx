@@ -7,7 +7,9 @@ import { MailInboxDrawer } from './components/MailInboxDrawer.tsx';
 import { OrdersView } from './components/OrdersView.tsx';
 import { ProductCard } from './components/ProductCard.tsx';
 import { ProductDetailModal } from './components/ProductDetailModal.tsx';
+import { onAuthStateChanged } from 'firebase/auth';
 import { api } from './lib/api.ts';
+import { auth } from './lib/firebase.ts';
 import type { CartItem, Coupon, EmailMessage, Order, Product, User } from './types.ts';
 
 const HERO_IMAGE_URL = '/src/assets/images/hero_fashion_editorial_1798011110606.jpg';
@@ -62,6 +64,29 @@ export default function App() {
       .health()
       .then((res) => setSmtpConfigured(res.smtpConfigured))
       .catch(() => {});
+  }, []);
+
+  // Restore Google Firebase session if signed in (fetches fresh short-lived ID token)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (!firebaseUser) return;
+      try {
+        const idToken = await firebaseUser.getIdToken();
+        const synced = await api.syncGoogleUser(idToken);
+        setToken(idToken);
+        setUser(synced.user);
+        setUnreadEmailCount(synced.unreadEmailCount);
+        const [ordersRes, emailsRes] = await Promise.all([
+          api.getOrders(idToken).catch(() => ({ orders: [] })),
+          api.getEmails(idToken).catch(() => ({ emails: [], smtpConfigured: false })),
+        ]);
+        setOrders(ordersRes.orders);
+        setEmails(emailsRes.emails);
+      } catch {
+        // Non-blocking
+      }
+    });
+    return () => unsubscribe();
   }, []);
 
   // Fetch filtered catalog from backend API

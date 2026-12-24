@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
-import { insertEmail } from './db.ts';
+import { insertEmail } from '../src/db/repository.ts';
 import type { EmailMessageRecord, OrderRecord } from './types.ts';
 
 function isSmtpConfigured(): boolean {
@@ -174,6 +174,6 @@ export async function dispatchOtpEmail(params: {
     createdAt: new Date().toISOString(),
   };
 
-  insertEmail(record);
+  await insertEmail(record);
   return record;
 }

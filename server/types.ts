@@ -31,11 +31,12 @@ export interface Product {
 
 export interface UserRecord {
   id: string;
+  uid?: string;
   name: string;
   email: string;
   phone: string;
-  passwordHash: string;
-  passwordSalt: string;
+  passwordHash?: string;
+  passwordSalt?: string;
   emailVerified: boolean;
   createdAt: string;
   updatedAt: string;
